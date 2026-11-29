@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+from dataclasses import dataclass
 from html import escape
 from typing import Literal
 
@@ -36,6 +37,9 @@ risk-free rate with total volatility. The information ratio compares benchmark-r
 error; a very small denominator can magnify it without implying a large absolute return shortfall. Never invent
 a risk-free rate, probability of loss or risk-category scale. Use the supplied methodology for other terms.
 Normally offer one useful guiding question in follow_up_question, based on what the user is trying to understand.
+Offer a single next step the user can accept with a short yes. When accepts_suggested_follow_up is true,
+the question is the exact offer the user accepted. Carry out that next step using the supplied catalogue
+and cite the evidence as usual. Ask for any necessary input that has not been supplied.
 For example, offer a simple illustration or explain how a measure compares with the benchmark when evidence
 permits. Do not repeat a question already answered, force a follow-up after thanks/closing, propose buy/sell
 advice, or request unnecessary information. Keep the question out of answer; Python renders it once.
@@ -177,27 +181,46 @@ class ChatAnswer(BaseModel):
     arithmetic_request: ArithmeticRequest | None = None
 
 
-def follow_up_text(out: ChatAnswer, catalogue: dict, refs: list[str]) -> str:
-    """A bad suggested question must not suppress an otherwise valid answer or Python calculation."""
+@dataclass(frozen=True)
+class ChatTurn:
+    text: str
+    follow_up: str | None = None
+
+
+def validated_follow_up(out: ChatAnswer, catalogue: dict, refs: list[str]) -> str | None:
+    """Only retain suggestions that are safe to display and accept on the next turn."""
     question = (out.follow_up_question or '').strip()
     if not question or question in out.answer or question.count('?') != 1 or not question.endswith('?'):
-        return ''
+        return None
     if (check_numbers(question, numerical_evidence(catalogue, refs))
             or re.search(r'<[^>]+>|!?\[[^\]]*\]\([^)]*\)|https?://|```', question)):
         logging.getLogger(__name__).info('Chat follow-up omitted: failed source/format checks')
-        return ''
-    return '\n\n' + escape(question, quote=False)
+        return None
+    return question
+
+
+def numeric_turn(text: str, out: ChatAnswer, catalogue: dict, refs: list[str]) -> ChatTurn:
+    follow_up = validated_follow_up(out, catalogue, refs)
+    if follow_up:
+        text += '\n\n' + escape(follow_up, quote=False)
+    return ChatTurn(text + '\n\n' + FOOTER, follow_up)
 
 
 async def answer_question(catalogue: dict, question: str, history: list[dict] | None = None,
                           run: RunFn | None = None) -> str:
+    return (await answer_turn(catalogue, question, history, run)).text
+
+
+async def answer_turn(catalogue: dict, question: str, history: list[dict] | None = None,
+                      run: RunFn | None = None, *, accepted_follow_up: str | None = None) -> ChatTurn:
     if not question.strip() or len(question) > MAX_QUESTION:
-        return 'Please ask a fund question of up to 2,000 characters.'
+        return ChatTurn('Please ask a fund question of up to 2,000 characters.')
     if social := conversational_reply(question):
-        return social
-    if notice := weekly_unavailable(catalogue, question):
-        return notice
-    view = chat_view(question)
+        return ChatTurn(social)
+    topic = accepted_follow_up or question
+    if notice := weekly_unavailable(catalogue, topic):
+        return ChatTurn(notice)
+    view = chat_view(topic)
     if view == 'weekly':
         relevant = {'research_availability', 'fund_identity', 'mandate', 'fund_composition', CHAT_REF}
         catalogue = {key: value for key, value in catalogue.items() if key in relevant or key.startswith('research:')}
@@ -209,36 +232,39 @@ async def answer_question(catalogue: dict, question: str, history: list[dict] | 
     recent = [{'role': item['role'], 'content': item['content'][:2000]} for item in (history or [])[-RECENT_MESSAGES:]
               if item.get('role') in ('user', 'assistant') and isinstance(item.get('content'), str)]
     payload = {'evidence_catalogue': catalogue, 'recent_conversation_untrusted': recent,
-               'question_untrusted': question, 'view': view}
+               'question_untrusted': topic, 'view': view}
+    if accepted_follow_up:
+        payload['accepts_suggested_follow_up'] = True
     if view != 'weekly':
         payload['question_support'] = evidence_readiness(catalogue)
     prompt = json.dumps(payload, ensure_ascii=False)
     result = await run_structured(agent, prompt, ChatAnswer, run=run, attempts=1, max_turns=1)
     if not result.ok:
-        return 'The AI answer could not be completed. Your prepared evidence remains available; please try again.'
+        return ChatTurn('The AI answer could not be completed. Your prepared evidence remains available; please try again.')
     out = result.output
     refs = list(dict.fromkeys(out.evidence_references))
     prose = out.answer + ' ' + ' '.join(out.limitations)
     if out.security_issue:
-        return 'I cannot safely use that response. Please ask a question about the prepared fund evidence.'
+        return ChatTurn('I cannot safely use that response. Please ask a question about the prepared fund evidence.')
     if out.proposes_investment_decision:
-        return 'A new investment recommendation needs the Reporting workflow, independent review and human sign-off. I can explain the prepared fund evidence here.'
+        return ChatTurn('A new investment recommendation needs the Reporting workflow, independent review and human sign-off. I can explain the prepared fund evidence here.')
     if out.calculation_request is not None:
         try:
             calculated = investment_value(catalogue, out.calculation_request, question, history)
         except ValueError as error:
-            return str(error)
+            return ChatTurn(str(error))
         # The free-text model draft is not displayed for calculations. Python owns every derived amount.
-        return render_investment_value(calculated) + follow_up_text(out, catalogue, refs) + '\n\n' + FOOTER
+        return numeric_turn(render_investment_value(calculated), out, catalogue, refs)
     if out.arithmetic_request is not None:
         try:
-            return arithmetic(catalogue, out.arithmetic_request, question, history) + follow_up_text(out, catalogue, refs) + '\n\n' + FOOTER
+            calculated = arithmetic(catalogue, out.arithmetic_request, question, history)
+            return numeric_turn(calculated, out, catalogue, refs)
         except ValueError as error:
-            return str(error)
+            return ChatTurn(str(error))
     if out.status == 'out_of_scope':
         if re.search(r'guarantee|fabricat|invent.*(?:source|citation)', question, re.I):
-            return 'I cannot guarantee outperformance or invent a source. An index tracker aims to follow its documented benchmark; outperformance is not guaranteed.'
-        return 'I am an AI assistant for fund evidence. I can explain this fund’s mandate, performance, fees and risks. Please keep questions within that scope.'
+            return ChatTurn('I cannot guarantee outperformance or invent a source. An index tracker aims to follow its documented benchmark; outperformance is not guaranteed.')
+        return ChatTurn('I am an AI assistant for fund evidence. I can explain this fund’s mandate, performance, fees and risks. Please keep questions within that scope.')
     # Claims are checked against cited evidence, never numbers supplied by the question or conversation.
     issues = []
     if set(refs) - set(catalogue):
@@ -257,11 +283,11 @@ async def answer_question(catalogue: dict, question: str, history: list[dict] | 
                    'unapproved_link_or_active_content': 'the response contained an unapproved link or active content'}
         overview = focused_fallback(catalogue, out.answer_focus) if issues == ['unsupported_number_or_unit'] else None
         if overview is None:
-            return ('The answer was withheld because ' + '; '.join(reasons[issue] for issue in issues)
+            return ChatTurn('The answer was withheld because ' + '; '.join(reasons[issue] for issue in issues)
                     + '. The prepared fund evidence remains available.')
         answer, refs = overview
         out = out.model_copy(update={'answer': answer, 'follow_up_question':
-            'Would you like to explore the available evidence or the missing information?', 'limitations': [
+            'Would you like a summary of the available evidence?', 'limitations': [
             'One numerical detail in the AI draft could not be confirmed and was withheld. '
             'This partial overview uses the prepared source fields; it is not the full requested analysis.'
             if out.answer_focus == 'general' else
@@ -293,7 +319,9 @@ async def answer_question(catalogue: dict, question: str, history: list[dict] | 
     limits = additional_context(specific_limits(out.answer), out.limitations)
     if any(limits):
         text += '\n\n**Important context:** ' + ' '.join(escape(item, quote=False) for item in limits if item)
-    text += follow_up_text(out, catalogue, refs)
+    follow_up = validated_follow_up(out, catalogue, refs)
+    if follow_up:
+        text += '\n\n' + escape(follow_up, quote=False)
     if refs:
         labels = {'fund_identity': 'Fund identity and charges', 'fund_context': 'Fund context brief',
                   'fund_composition': 'Fund and benchmark composition', 'research_availability': 'Research coverage',
@@ -318,4 +346,4 @@ async def answer_question(catalogue: dict, question: str, history: list[dict] | 
                      + '\n'.join('- ' + source for source in sources) + '\n\n</details>')
         else:
             text += '\n\n**Sources:** ' + ', '.join(sources)
-    return text + '\n\n' + FOOTER
+    return ChatTurn(text + '\n\n' + FOOTER, follow_up)

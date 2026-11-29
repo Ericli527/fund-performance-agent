@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 from html import escape
 from pathlib import Path
@@ -246,7 +247,7 @@ async def prepare_session(selected: list[dict], benchmark: dict, state: dict, li
                 bundle['summary'] = brief(bundle)
         if not matches(state, selected, benchmark):
             return None, 'Inputs changed during preparation. Prepare the new fund evidence before chatting.'
-        return state | {'bundle': bundle, 'history': [], 'usage': (state.get('usage') or []) + calls}, bundle['summary']
+        return state | {'bundle': bundle, 'history': [], 'pending_follow_up': None, 'usage': (state.get('usage') or []) + calls}, bundle['summary']
     except Exception as error:
         logging.getLogger(__name__).warning('Chat evidence preparation failed (%s)', type(error).__name__)
         return None, 'The evidence could not be prepared. Check the inputs and try again; your attachments are unchanged.'
@@ -258,7 +259,7 @@ async def prepare_session(selected: list[dict], benchmark: dict, state: dict, li
 
 async def reply(selected: list[dict], benchmark: dict, state: dict | None, question: str, limits, run=None):
     from fund_performance.agents.base import AI_CALLS, api_key_present
-    from fund_performance.agents.chatbot import MAX_QUESTION, answer_question
+    from fund_performance.agents.chatbot import MAX_QUESTION, answer_turn
     from fund_performance.config import load_settings
     if not state or not state.get('bundle') or state.get('invalidated'):
         return None, [], 'Prepare the fund evidence first.'
@@ -269,11 +270,18 @@ async def reply(selected: list[dict], benchmark: dict, state: dict | None, quest
         return state, history, 'Please ask a fund question of up to 2,000 characters.'
     from fund_performance.chat_presentation import conversational_reply
     from fund_performance.chat_views import weekly_unavailable
-    local_answer = conversational_reply(question) or weekly_unavailable(state['bundle']['catalogue'], question)
+    affirmative = re.fullmatch(
+        r'(?:yes(?:,? please)?|yeah(?:,? please)?|sure(?:,? please)?|go ahead|please do)[.! ]*',
+        question.strip(), re.I)
+    accepted = state.get('pending_follow_up') if affirmative else None
+    if affirmative and not accepted:
+        local_answer = 'What would you like to explore about this fund?'
+    else:
+        local_answer = conversational_reply(question) or weekly_unavailable(state['bundle']['catalogue'], accepted or question)
     if local_answer:
         history = (history + [{'role': 'user', 'content': escape(question, quote=False)},
                               {'role': 'assistant', 'content': local_answer}])[-40:]
-        return state | {'history': history}, history, 'Response complete.'
+        return state | {'history': history, 'pending_follow_up': None}, history, 'Response complete.'
     if ai_disabled() or (run is None and not api_key_present()):
         return state, history, 'AI chat is unavailable in this environment. The prepared evidence remains available.'
     if refused := limits.start():
@@ -281,8 +289,9 @@ async def reply(selected: list[dict], benchmark: dict, state: dict | None, quest
     calls = []
     token = AI_CALLS.set(calls)
     try:
-        answer = await asyncio.wait_for(answer_question(state['bundle']['catalogue'], question, history, run),
-                                         timeout=load_settings().timeouts_seconds.narrative)
+        turn = await asyncio.wait_for(
+            answer_turn(state['bundle']['catalogue'], question, history, run, accepted_follow_up=accepted),
+            timeout=load_settings().timeouts_seconds.narrative)
     except Exception as error:
         logging.getLogger(__name__).warning('Chat answer failed (%s)', type(error).__name__)
         return state, history, 'The answer could not be completed. Your evidence and conversation remain available.'
@@ -292,5 +301,7 @@ async def reply(selected: list[dict], benchmark: dict, state: dict | None, quest
     if not matches(state, selected, benchmark):
         return None, [], 'Inputs changed while answering. Prepare the new evidence; the old answer was withheld.'
     history = (history + [{'role': 'user', 'content': escape(question, quote=False)},
-                           {'role': 'assistant', 'content': answer}])[-40:]
-    return state | {'history': history, 'usage': (state.get('usage') or []) + calls}, history, 'Response complete; review its sources and qualifications.'
+                           {'role': 'assistant', 'content': turn.text}])[-40:]
+    updated = state | {'history': history, 'pending_follow_up': turn.follow_up,
+                       'usage': (state.get('usage') or []) + calls}
+    return updated, history, 'Response complete; review its sources and qualifications.'

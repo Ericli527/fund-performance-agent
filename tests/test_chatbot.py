@@ -230,7 +230,9 @@ def test_new_conversation_keeps_prepared_evidence_without_starting_an_agent():
     callbacks = {fn.name: fn.fn for fn in build_ui().fns.values()}
     state = session(entries())
     state['history'] = [{'role': 'user', 'content': 'Old question'}]
+    state['pending_follow_up'] = 'Would you like to explore holdings?'
     new, history, question, status = callbacks['new_conversation'](state)
+    assert new['pending_follow_up'] is None
     assert new['bundle'] is state['bundle'] and new['history'] == history == []
     assert question == status == '' and state['history']
 

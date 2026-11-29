@@ -1293,7 +1293,7 @@ def build_ui(limits: AiLimits | None = None) -> gr.Blocks:
             return None, 'Inputs changed. Prepare fund evidence before chatting.', [], gr.update(interactive=False), gr.update(value='', interactive=False), fund_header(), gr.update(open=True)
 
         def new_conversation(current):
-            return (current | {'history': []} if current else None), [], '', ''
+            return (current | {'history': [], 'pending_follow_up': None} if current else None), [], '', ''
 
         prepare_chat.click(on_prepare_chat, chat_file_inputs + [chat_state],
                            [chat_state, chat_summary, conversation, prepare_chat, chat_send, chat_question, chat_heading, chat_evidence],
