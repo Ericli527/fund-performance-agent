@@ -79,3 +79,47 @@ def test_calculated_cash_answer_defines_nav_and_adds_a_safe_question():
     assert 'PNAV' not in text
     assert 'not deducted again' in text and out['follow_up_question'] in text
     assert text.count(FOOTER) == 1
+
+
+def test_yes_accepts_the_latest_published_follow_up_even_after_long_rendered_answer(limits):
+    selected = entries()
+    state = session(selected)
+    state['bundle']['catalogue']['fund_composition'] = {'fund': {'holdings': [
+        {'name': 'Example Corp', 'weight_pct': 8.4, 'subject': 'fund', 'source': 'Factsheet, page 1'}]}}
+    question = 'Would you like to explore the risks associated with the fund’s largest holdings?'
+    grounded = ANSWER | {'answer': 'Large holdings can drive concentration risk.',
+                         'evidence_references': ['fund_composition'], 'limitations': []}
+    runner = FakeRun(
+        ANSWER | {'answer': 'The prepared factsheet reports the fund’s largest holdings. ' * 40,
+                  'evidence_references': ['fund_composition'], 'limitations': [],
+                  'follow_up_question': question},
+        grounded,
+    )
+
+    prepared, history, _ = asyncio.run(reply(selected, {}, state, 'What does the fund hold?', limits, run=runner))
+    assert question in history[-1]['content'][2000:]
+    updated, history, _ = asyncio.run(reply(selected, {}, prepared, 'Yes, please!', limits, run=runner))
+    payload = json.loads(runner.prompts[1])
+    assert len(runner.prompts) == 2 and payload['accepts_suggested_follow_up'] is True
+    assert payload['question_untrusted'] == question
+    assert history[-2]['content'] == 'Yes, please!'
+    assert grounded['answer'] in history[-1]['content'] and '[fund_composition]' in history[-1]['content']
+    assert updated['pending_follow_up'] is None
+
+
+def test_yes_without_a_published_follow_up_asks_for_a_topic_locally(limits):
+    selected = entries()
+    runner = FakeRun()
+    state, history, _ = asyncio.run(reply(selected, {}, session(selected), 'Yes', limits, run=runner))
+    assert not runner.prompts and not limits.used_today()
+    assert 'What would you like to explore' in history[-1]['content']
+    assert state['pending_follow_up'] is None
+
+
+def test_an_accepted_follow_up_still_requires_sources(limits):
+    selected = entries()
+    state = session(selected) | {'pending_follow_up': 'Would you like to explore the fund’s charges?'}
+    runner = FakeRun(ANSWER | {'evidence_references': [], 'follow_up_question': 'Would you like more detail?'})
+    updated, history, _ = asyncio.run(reply(selected, {}, state, 'Sure', limits, run=runner))
+    assert 'withheld because supporting sources were not identified' in history[-1]['content']
+    assert 'more detail' not in history[-1]['content'] and updated['pending_follow_up'] is None
